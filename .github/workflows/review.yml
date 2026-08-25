@@ -1,0 +1,75 @@
+name: review
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write      # yorum yazmak için
+  id-token: write           # WIF için
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0    # diff için tam geçmiş gerekli
+
+      - id: auth
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: projects/328234140484/locations/global/workloadIdentityPools/github-pool/providers/github-provider
+          service_account: github-ci@finops-agent-497422.iam.gserviceaccount.com
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install google-genai
+
+      - name: Diff al
+        run: |
+          git diff --unified=20 \
+            origin/${{ github.base_ref }}...HEAD > /tmp/diff.txt
+          wc -l /tmp/diff.txt
+
+      - name: Gemini incelemesi
+        env:
+          GOOGLE_CLOUD_PROJECT: finops-agent-497422
+          GOOGLE_CLOUD_LOCATION: global
+          GOOGLE_GENAI_USE_VERTEXAI: "true"
+        run: |
+          python - <<'PY' > /tmp/review.md
+          import pathlib
+          from google import genai
+
+          diff = pathlib.Path("/tmp/diff.txt").read_text()[:100000]
+
+          prompt = f"""Sen bir kod inceleyicisin. Aşağıdaki diff'i DOĞRULUK
+          açısından incele: hatalar, kaçırılmış edge case'ler, eksik hata
+          yönetimi, kaynak sızıntıları.
+
+          Kurallar:
+          - Sadece bu diff'te GÖRÜNEN sorunları yaz. Tahmin yürütme.
+          - Stil ve formatlama yorumu yapma, onları ruff hallediyor.
+          - Sorun yoksa "Doğruluk açısından bulgu yok." yaz, uydurma.
+          - En fazla 5 bulgu. Her biri tek cümle + dosya:satır.
+          - Türkçe yaz.
+
+          DIFF:
+          {diff}
+          """
+
+          client = genai.Client()
+          r = client.models.generate_content(
+              model="gemini-2.5-flash", contents=prompt
+          )
+          print("## Gemini incelemesi — doğruluk\n")
+          print(r.text)
+          PY
+
+      - name: PR'a yorum yaz
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh pr comment ${{ github.event.pull_request.number }} --body-file /tmp/review.md
